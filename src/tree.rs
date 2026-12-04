@@ -7,6 +7,10 @@ use std::sync::{
 use crate::model::{ProcessIdentity, ProcessRecord};
 
 pub const SYNTHETIC_ROOT_PID: i32 = 0;
+/// The PID of the synthetic machine record that roots the Windows tree.
+/// Windows process IDs are multiples of four, so it never names a process;
+/// orphans already fall back to PID 1, as they do to init on Unix.
+pub const WINDOWS_MACHINE_ROOT_PID: i32 = 1;
 static NEXT_TOPOLOGY_VERSION: AtomicU64 = AtomicU64::new(1);
 
 /// A parent edge uses process creation time as well as PID, so consumers cannot
@@ -187,6 +191,43 @@ impl ProcessTreeCache {
     }
 }
 
+/// Roots a process list that has no single parent under `machine`.
+///
+/// Windows has no init process: System and every process whose parent exited
+/// are separate roots, so no row shows the machine's total usage. Processes
+/// whose parent is absent, is themselves, or started after them (Windows
+/// keeps a parent PID after the parent exits, and the PID can be reused) are
+/// reparented to [`WINDOWS_MACHINE_ROOT_PID`], and `machine` is inserted as
+/// the only root. The reparenting is deterministic, so topology reuse still
+/// sees unchanged raw parents between samples. Lists that already contain
+/// that PID are left untouched.
+pub fn adopt_into_machine_root(records: &mut Vec<ProcessRecord>, mut machine: ProcessRecord) {
+    if records
+        .iter()
+        .any(|record| record.pid() == WINDOWS_MACHINE_ROOT_PID)
+    {
+        return;
+    }
+    let started: HashMap<i32, u64> = records
+        .iter()
+        .map(|record| (record.pid(), record.start_time_unix_ms()))
+        .collect();
+    for record in records.iter_mut() {
+        let orphan = record.ppid == SYNTHETIC_ROOT_PID
+            || record.ppid == record.pid()
+            || started
+                .get(&record.ppid)
+                .is_none_or(|&parent_started| parent_started > record.start_time_unix_ms());
+        if orphan {
+            record.ppid = WINDOWS_MACHINE_ROOT_PID;
+        }
+    }
+    machine.identity.pid = WINDOWS_MACHINE_ROOT_PID;
+    machine.ppid = SYNTHETIC_ROOT_PID;
+    let at = records.partition_point(|record| record.pid() < WINDOWS_MACHINE_ROOT_PID);
+    records.insert(at, machine);
+}
+
 /// One-shot compatibility API. Repeated samplers should retain a
 /// [ProcessTreeCache] or use [crate::ProcessTreeEngine] instead.
 pub fn synthesize_tree_and_aggregates(processes: &mut [ProcessRecord]) {
@@ -222,6 +263,83 @@ impl TreeAggregate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn started(pid: i32, ppid: i32, start_time_unix_ms: u64) -> ProcessRecord {
+        let mut record = ProcessRecord::synthetic(pid, ppid, format!("p{pid}"));
+        record.identity.start_time_unix_ms = start_time_unix_ms;
+        record
+    }
+
+    #[test]
+    fn machine_root_adopts_windows_roots_orphans_and_stale_parents() {
+        let mut records = vec![
+            started(4, 0, 10),      // System
+            started(120, 4, 11),    // child of System
+            started(600, 588, 20),  // parent 588 exited
+            started(700, 800, 30),  // PID 800 reused by a later process
+            started(800, 4, 40),    // the reusing process
+            started(900, 900, 50),  // self-parented
+            started(1000, 800, 60), // real child of 800
+        ];
+        let mut machine = ProcessRecord::synthetic(0, 0, "HOST");
+        machine.identity.start_time_unix_ms = 5;
+        adopt_into_machine_root(&mut records, machine);
+
+        let parent = |pid| records.iter().find(|r| r.pid() == pid).unwrap().ppid;
+        assert_eq!(records[0].pid(), WINDOWS_MACHINE_ROOT_PID);
+        assert_eq!(records[0].ppid, SYNTHETIC_ROOT_PID);
+        assert_eq!(records[0].name, "HOST");
+        assert_eq!(parent(4), WINDOWS_MACHINE_ROOT_PID);
+        assert_eq!(parent(120), 4);
+        assert_eq!(parent(600), WINDOWS_MACHINE_ROOT_PID);
+        assert_eq!(parent(700), WINDOWS_MACHINE_ROOT_PID);
+        assert_eq!(parent(800), 4);
+        assert_eq!(parent(900), WINDOWS_MACHINE_ROOT_PID);
+        assert_eq!(parent(1000), 800);
+
+        let mut cache = ProcessTreeCache::default();
+        let topology = cache.update(&mut records);
+        let roots: Vec<_> = topology
+            .parents
+            .iter()
+            .filter(|parent| parent.parent.is_none())
+            .collect();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].identity.pid, WINDOWS_MACHINE_ROOT_PID);
+        let machine = &records[0];
+        assert_eq!(machine.descendant_count, 7);
+    }
+
+    #[test]
+    fn machine_root_aggregates_every_process_and_keeps_topology_stable() {
+        let raw = || {
+            let mut a = started(4, 0, 10);
+            a.cpu_percent = 1.5;
+            a.rss_bytes = 100;
+            let mut b = started(600, 588, 20);
+            b.cpu_percent = 2.5;
+            b.rss_bytes = 50;
+            let mut records = vec![a, b];
+            adopt_into_machine_root(&mut records, started(0, 0, 5));
+            records
+        };
+        let mut cache = ProcessTreeCache::default();
+        let mut first = raw();
+        let topology = cache.update(&mut first);
+        assert_eq!(first[0].tree_cpu_percent, 4.0);
+        assert_eq!(first[0].tree_rss_bytes, 150);
+        assert_eq!(first[0].children, vec![4, 600]);
+        let mut second = raw();
+        assert_eq!(cache.update(&mut second).version, topology.version);
+    }
+
+    #[test]
+    fn machine_root_leaves_lists_with_pid_one_untouched() {
+        let mut records = vec![started(1, 0, 1), started(2, 0, 2)];
+        adopt_into_machine_root(&mut records, started(0, 0, 0));
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].ppid, 0);
+    }
 
     #[test]
     fn metric_samples_reuse_topology_even_when_enumeration_order_changes() {

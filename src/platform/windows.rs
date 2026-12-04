@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::mem;
 use std::ptr;
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
@@ -15,6 +16,9 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
+use windows_sys::Win32::System::SystemInformation::{
+    ComputerNameDnsHostname, GetComputerNameExW, GetTickCount64,
+};
 use windows_sys::Win32::System::Threading::{
     GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, OpenProcess, OpenProcessToken,
     OpenThread, QueryFullProcessImageNameW, ResumeThread, SuspendThread, TerminateProcess,
@@ -25,6 +29,7 @@ use crate::action::ProcessSignal;
 use crate::error::ProcessTreeError;
 use crate::model::{ProcessIdentity, ProcessRecord, ProcessStatus};
 use crate::platform::ProcessMetadata;
+use crate::tree::{adopt_into_machine_root, WINDOWS_MACHINE_ROOT_PID};
 
 const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 
@@ -72,7 +77,34 @@ pub(crate) fn enumerate_processes_reusing_metadata(
         }
     }
     records.sort_by_key(ProcessRecord::pid);
+    adopt_into_machine_root(&mut records, machine_record());
     Ok(records)
+}
+
+/// The synthetic root that stands for the whole machine. Its identity starts
+/// at boot, computed once so it stays stable across samples.
+fn machine_record() -> ProcessRecord {
+    static MACHINE: OnceLock<(String, u64)> = OnceLock::new();
+    let (name, booted_unix_ms) = MACHINE.get_or_init(|| {
+        let booted = crate::unix_now_ms().saturating_sub(unsafe { GetTickCount64() });
+        (
+            computer_name().unwrap_or_else(|| "Computer".to_owned()),
+            booted,
+        )
+    });
+    let mut record = ProcessRecord::synthetic(WINDOWS_MACHINE_ROOT_PID, 0, name.clone());
+    record.identity.start_time_unix_ms = *booted_unix_ms;
+    record
+}
+
+fn computer_name() -> Option<String> {
+    let mut buffer = vec![0u16; 256];
+    let mut len = buffer.len() as u32;
+    if unsafe { GetComputerNameExW(ComputerNameDnsHostname, buffer.as_mut_ptr(), &mut len) } == 0 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(&buffer[..len as usize]);
+    (!name.is_empty()).then_some(name)
 }
 
 fn read_process(
@@ -310,6 +342,11 @@ pub(crate) fn send_process_signal(
     identity: ProcessIdentity,
     signal: ProcessSignal,
 ) -> Result<(), ProcessTreeError> {
+    if identity.pid == WINDOWS_MACHINE_ROOT_PID {
+        return Err(ProcessTreeError::ProcessAction(
+            "the machine row is not a process".to_owned(),
+        ));
+    }
     match signal {
         ProcessSignal::Terminate | ProcessSignal::Kill => {
             let process = OwnedHandle::new(unsafe {
@@ -449,5 +486,35 @@ mod tests {
         assert!(current.start_time_unix_ms() > 0);
         assert!(!current.name.is_empty());
         assert!(!current.executable_path.is_empty());
+    }
+
+    #[test]
+    fn enumeration_has_one_stable_machine_root() {
+        let first = enumerate_processes().expect("enumerate Windows processes");
+        let second = enumerate_processes().expect("enumerate Windows processes");
+        let roots: Vec<_> = first.iter().filter(|record| record.ppid == 0).collect();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].pid(), WINDOWS_MACHINE_ROOT_PID);
+        assert!(!roots[0].name.is_empty());
+        let machine = |records: &[ProcessRecord]| {
+            records
+                .iter()
+                .find(|record| record.pid() == WINDOWS_MACHINE_ROOT_PID)
+                .map(ProcessRecord::identity_key)
+        };
+        assert_eq!(machine(&first), machine(&second));
+        let pids: std::collections::HashSet<_> = first.iter().map(ProcessRecord::pid).collect();
+        assert!(first
+            .iter()
+            .all(|record| record.ppid == 0 || pids.contains(&record.ppid)));
+    }
+
+    #[test]
+    fn machine_root_rejects_process_actions() {
+        let machine = machine_record();
+        assert!(matches!(
+            send_process_signal(machine.identity, ProcessSignal::Kill),
+            Err(ProcessTreeError::ProcessAction(_))
+        ));
     }
 }

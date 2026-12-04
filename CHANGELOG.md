@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Root the Windows process tree in one synthetic machine record
+  (`WINDOWS_MACHINE_ROOT_PID`, named after the computer), so its tree metrics
+  show the whole machine's usage. Windows has no init process: System and
+  every process whose parent exited used to be separate roots. Processes whose
+  parent PID is missing, is their own, or belongs to a process that started
+  after them (a reused PID) now hang below the machine record. Actions on it
+  are rejected. `adopt_into_machine_root` applies the same rule to any list.
+
 - Halve the cost of a Linux sample by caching socket owners. The engine lists
   sockets over netlink on every sample, as before, but keeps the socket inode
   to PID map between samples instead of reading every process's
