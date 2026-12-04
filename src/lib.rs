@@ -35,8 +35,8 @@ pub use network::{
 pub use platform::{enumerate_processes, gpu_metrics_available};
 pub use security::SecurityInfo;
 pub use tree::{
-    synthesize_tree_and_aggregates, ProcessParent, ProcessTopology, ProcessTreeCache,
-    SYNTHETIC_ROOT_PID,
+    adopt_into_machine_root, synthesize_tree_and_aggregates, ProcessParent, ProcessTopology,
+    ProcessTreeCache, SYNTHETIC_ROOT_PID, WINDOWS_MACHINE_ROOT_PID,
 };
 
 pub fn collect_snapshot() -> Result<ProcessSnapshot, ProcessTreeError> {
