@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use crate::error::ProcessTreeError;
@@ -567,15 +568,37 @@ fn nanos_to_ticks(nanos: u64) -> u64 {
     nanos.saturating_mul(clock_ticks_per_second()) / 1_000_000_000
 }
 
+/// Returns the host boot time in Unix milliseconds, cached for the lifetime of
+/// the process.
+///
+/// Linux computes `/proc/stat`'s `btime` dynamically from
+/// `CLOCK_REALTIME - CLOCK_BOOTTIME`, so RTC drift or NTP adjustments across
+/// suspend/resume can shift it by a second or more. Caching the first valid
+/// reading keeps every process's `(pid, start_time_unix_ms)` identity stable
+/// across standby and clock adjustments.
 fn boot_time_unix_ms(proc_root: &Path) -> u64 {
+    static CACHED_BOOT_TIME_UNIX_MS: OnceLock<u64> = OnceLock::new();
+    cached_boot_time_unix_ms(&CACHED_BOOT_TIME_UNIX_MS, proc_root)
+}
+
+fn cached_boot_time_unix_ms(cache: &OnceLock<u64>, proc_root: &Path) -> u64 {
+    if let Some(&value) = cache.get() {
+        return value;
+    }
+    match read_boot_time_unix_ms(proc_root) {
+        Some(value) if value > 0 => *cache.get_or_init(|| value),
+        _ => 0,
+    }
+}
+
+fn read_boot_time_unix_ms(proc_root: &Path) -> Option<u64> {
     fs::read_to_string(proc_root.join("stat"))
         .ok()
         .and_then(|text| {
             text.lines()
                 .find_map(|line| line.strip_prefix("btime ")?.parse::<u64>().ok())
         })
-        .unwrap_or(0)
-        .saturating_mul(1000)
+        .map(|seconds| seconds.saturating_mul(1000))
 }
 
 fn load_users(root: &Path) -> HashMap<u32, String> {
@@ -741,5 +764,31 @@ mod tests {
         assert!(is_drm_fd_target(Path::new("/run/host/dev/dri/card1")));
         assert!(!is_drm_fd_target(Path::new("/dev/null")));
         assert!(!is_drm_fd_target(Path::new("/tmp/renderD128")));
+    }
+
+    #[test]
+    fn cached_boot_time_ignores_subsequent_btime_drift() {
+        let root = std::env::temp_dir().join(format!(
+            "processtree-linux-btime-{}-{}",
+            std::process::id(),
+            crate::unix_now_ms()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create fake proc root");
+        let cache = OnceLock::new();
+
+        // Missing /proc/stat does not poison the cache with 0.
+        assert_eq!(cached_boot_time_unix_ms(&cache, &root), 0);
+
+        fs::write(root.join("stat"), "cpu  0 0 0 0\nbtime 1700000000\n")
+            .expect("write initial stat");
+        assert_eq!(cached_boot_time_unix_ms(&cache, &root), 1_700_000_000_000);
+
+        // Simulate /proc/stat btime shifting after standby/resume or NTP step.
+        fs::write(root.join("stat"), "cpu  0 0 0 0\nbtime 1700000002\n")
+            .expect("write drifted stat");
+        assert_eq!(cached_boot_time_unix_ms(&cache, &root), 1_700_000_000_000);
+
+        let _ = fs::remove_dir_all(root);
     }
 }
