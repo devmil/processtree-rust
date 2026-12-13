@@ -50,7 +50,7 @@ pub(crate) struct CpuSampler {
 
 pub(crate) struct GpuSampler {
     sampled_at: Option<Instant>,
-    nanos_by_identity: HashMap<(i32, u64), u64>,
+    samples_by_identity: HashMap<(i32, u64), ProcessGpuSample>,
     last_percent_by_identity: HashMap<(i32, u64), f64>,
     drm_descriptors_by_identity: HashMap<(i32, u64), Vec<OsString>>,
     full_scan_count: u64,
@@ -60,7 +60,7 @@ impl GpuSampler {
     pub fn new() -> Self {
         Self {
             sampled_at: None,
-            nanos_by_identity: HashMap::new(),
+            samples_by_identity: HashMap::new(),
             last_percent_by_identity: HashMap::new(),
             drm_descriptors_by_identity: HashMap::new(),
             full_scan_count: 0,
@@ -119,23 +119,18 @@ impl GpuSampler {
                 .cloned()
                 .unwrap_or_default();
             let mut current =
-                process_gpu_nanos_from_descriptors(&proc_root, record.pid(), &descriptors);
+                process_gpu_sample_from_descriptors(&proc_root, record.pid(), &descriptors);
             if current.is_none() && !discover && !descriptors.is_empty() {
                 descriptors =
                     discover_drm_descriptors(&proc_root, record.pid()).unwrap_or_default();
                 current =
-                    process_gpu_nanos_from_descriptors(&proc_root, record.pid(), &descriptors);
+                    process_gpu_sample_from_descriptors(&proc_root, record.pid(), &descriptors);
                 self.drm_descriptors_by_identity
                     .insert(identity, descriptors);
             }
-            record.gpu_percent = match (
-                elapsed_nanos,
-                current,
-                self.nanos_by_identity.get(&identity),
-            ) {
-                (Some(wall), Some(current), Some(previous)) if wall > 0 => {
-                    let percent = current.saturating_sub(*previous) as f64 / wall as f64 * 100.0;
-                    percent.clamp(0.0, 100.0)
+            record.gpu_percent = match (current.as_ref(), self.samples_by_identity.get(&identity)) {
+                (Some(current), Some(previous)) => {
+                    compute_gpu_percent(previous, current, elapsed_nanos)
                 }
                 _ => 0.0,
             };
@@ -147,7 +142,7 @@ impl GpuSampler {
         }
 
         self.sampled_at = Some(now);
-        self.nanos_by_identity = next;
+        self.samples_by_identity = next;
         self.last_percent_by_identity
             .retain(|identity, _| seen.contains_key(identity));
         self.drm_descriptors_by_identity
@@ -156,9 +151,14 @@ impl GpuSampler {
 }
 
 #[cfg(test)]
-fn process_gpu_nanos(proc_root: &Path, pid: i32) -> Option<u64> {
+fn process_gpu_sample(proc_root: &Path, pid: i32) -> Option<ProcessGpuSample> {
     let descriptors = discover_drm_descriptors(proc_root, pid)?;
-    process_gpu_nanos_from_descriptors(proc_root, pid, &descriptors)
+    process_gpu_sample_from_descriptors(proc_root, pid, &descriptors)
+}
+
+#[cfg(test)]
+fn process_gpu_nanos(proc_root: &Path, pid: i32) -> Option<u64> {
+    process_gpu_sample(proc_root, pid).and_then(|sample| sample.engine_nanos)
 }
 
 fn discover_drm_descriptors(proc_root: &Path, pid: i32) -> Option<Vec<OsString>> {
@@ -179,15 +179,56 @@ fn discover_drm_descriptors(proc_root: &Path, pid: i32) -> Option<Vec<OsString>>
     Some(descriptors)
 }
 
-fn process_gpu_nanos_from_descriptors(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DrmEngineCycles {
+    cycles: u64,
+    total_cycles: u64,
+    capacity: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ProcessGpuSample {
+    engine_nanos: Option<u64>,
+    engine_cycles: HashMap<(String, String), DrmEngineCycles>,
+}
+
+fn compute_gpu_percent(
+    previous: &ProcessGpuSample,
+    current: &ProcessGpuSample,
+    elapsed_nanos: Option<u64>,
+) -> f64 {
+    let mut percent = 0.0;
+    if let (Some(wall), Some(curr_ns), Some(prev_ns)) =
+        (elapsed_nanos, current.engine_nanos, previous.engine_nanos)
+    {
+        if wall > 0 {
+            percent += curr_ns.saturating_sub(prev_ns) as f64 / wall as f64 * 100.0;
+        }
+    }
+    for (key, curr) in &current.engine_cycles {
+        let Some(prev) = previous.engine_cycles.get(key) else {
+            continue;
+        };
+        if curr.total_cycles > prev.total_cycles && curr.cycles >= prev.cycles {
+            let delta_cycles = (curr.cycles - prev.cycles) as f64;
+            let delta_total = (curr.total_cycles - prev.total_cycles) as f64;
+            let capacity = curr.capacity.max(1) as f64;
+            percent += delta_cycles / (delta_total * capacity) * 100.0;
+        }
+    }
+    percent.clamp(0.0, 100.0)
+}
+
+fn process_gpu_sample_from_descriptors(
     proc_root: &Path,
     pid: i32,
     descriptors: &[OsString],
-) -> Option<u64> {
+) -> Option<ProcessGpuSample> {
     let fdinfo_root = proc_root.join(pid.to_string()).join("fdinfo");
-    let mut clients = HashMap::<String, u64>::new();
-    let mut anonymous_total = 0u64;
-    let mut found = false;
+    let mut nanos_clients = HashMap::<String, u64>::new();
+    let mut anonymous_nanos = 0u64;
+    let mut has_nanos = false;
+    let mut cycle_clients = HashMap::<String, HashMap<String, DrmEngineCycles>>::new();
 
     for descriptor in descriptors {
         let Ok(contents) = fs::read_to_string(fdinfo_root.join(descriptor)) else {
@@ -196,22 +237,47 @@ fn process_gpu_nanos_from_descriptors(
         let Some(sample) = parse_drm_fdinfo(&contents) else {
             continue;
         };
-        found = true;
-        if let Some(client_key) = sample.client_key {
-            clients
+        if let Some(engine_nanos) = sample.engine_nanos {
+            has_nanos = true;
+            if let Some(client_key) = sample.client_key {
+                nanos_clients
+                    .entry(client_key)
+                    .and_modify(|current| *current = (*current).max(engine_nanos))
+                    .or_insert(engine_nanos);
+            } else {
+                anonymous_nanos = anonymous_nanos.saturating_add(engine_nanos);
+            }
+        } else if !sample.engine_cycles.is_empty() {
+            let client_key = sample
+                .client_key
+                .unwrap_or_else(|| format!("fd:{}", descriptor.to_string_lossy()));
+            // Keep a single coherent (cycles, total_cycles) reading per DRM client.
+            cycle_clients
                 .entry(client_key)
-                .and_modify(|current| *current = (*current).max(sample.engine_nanos))
-                .or_insert(sample.engine_nanos);
-        } else {
-            anonymous_total = anonymous_total.saturating_add(sample.engine_nanos);
+                .or_insert(sample.engine_cycles);
         }
     }
 
-    found.then(|| {
-        clients
+    let engine_nanos = has_nanos.then(|| {
+        nanos_clients
             .into_values()
-            .fold(anonymous_total, u64::saturating_add)
-    })
+            .fold(anonymous_nanos, u64::saturating_add)
+    });
+    let mut engine_cycles = HashMap::new();
+    for (client_key, engines) in cycle_clients {
+        for (engine, cycles) in engines {
+            engine_cycles.insert((client_key.clone(), engine), cycles);
+        }
+    }
+
+    if engine_nanos.is_none() && engine_cycles.is_empty() {
+        None
+    } else {
+        Some(ProcessGpuSample {
+            engine_nanos,
+            engine_cycles,
+        })
+    }
 }
 
 fn is_drm_fd_target(target: &Path) -> bool {
@@ -227,14 +293,25 @@ fn is_drm_fd_target(target: &Path) -> bool {
 
 struct DrmFdinfoSample {
     client_key: Option<String>,
-    engine_nanos: u64,
+    engine_nanos: Option<u64>,
+    engine_cycles: HashMap<String, DrmEngineCycles>,
+}
+
+fn parse_fdinfo_u64(value: &str) -> Option<u64> {
+    value
+        .split_whitespace()
+        .next()
+        .and_then(|number| number.parse::<u64>().ok())
 }
 
 fn parse_drm_fdinfo(contents: &str) -> Option<DrmFdinfoSample> {
     let mut client_id = None;
     let mut device = None;
     let mut engine_nanos = 0u64;
-    let mut has_engine_counter = false;
+    let mut has_engine_nanos = false;
+    let mut cycles_by_engine = HashMap::<String, u64>::new();
+    let mut total_cycles_by_engine = HashMap::<String, u64>::new();
+    let mut capacity_by_engine = HashMap::<String, u64>::new();
 
     for line in contents.lines() {
         let Some((key, value)) = line.split_once(':') else {
@@ -242,28 +319,57 @@ fn parse_drm_fdinfo(contents: &str) -> Option<DrmFdinfoSample> {
         };
         let key = key.trim();
         let value = value.trim();
-        match key {
-            "drm-client-id" => client_id = value.split_whitespace().next().map(str::to_owned),
-            "drm-pdev" | "drm-device" => {
-                device = value.split_whitespace().next().map(str::to_owned);
-            }
-            _ if key.starts_with("drm-engine-") && !key.starts_with("drm-engine-capacity-") => {
-                if let Some(nanos) = value
-                    .split_whitespace()
-                    .next()
-                    .and_then(|number| number.parse::<u64>().ok())
-                {
-                    engine_nanos = engine_nanos.saturating_add(nanos);
-                    has_engine_counter = true;
+        if key == "drm-client-id" {
+            client_id = value.split_whitespace().next().map(str::to_owned);
+        } else if matches!(key, "drm-pdev" | "drm-device") {
+            device = value.split_whitespace().next().map(str::to_owned);
+        } else if let Some(engine) = key.strip_prefix("drm-engine-capacity-") {
+            if let Some(capacity) = parse_fdinfo_u64(value) {
+                if capacity > 0 {
+                    capacity_by_engine.insert(engine.to_owned(), capacity);
                 }
             }
-            _ => {}
+        } else if key.starts_with("drm-engine-") {
+            if let Some(nanos) = parse_fdinfo_u64(value) {
+                engine_nanos = engine_nanos.saturating_add(nanos);
+                has_engine_nanos = true;
+            }
+        } else if let Some(engine) = key.strip_prefix("drm-cycles-") {
+            if let Some(cycles) = parse_fdinfo_u64(value) {
+                cycles_by_engine.insert(engine.to_owned(), cycles);
+            }
+        } else if let Some(engine) = key.strip_prefix("drm-total-cycles-") {
+            if let Some(total_cycles) = parse_fdinfo_u64(value) {
+                total_cycles_by_engine.insert(engine.to_owned(), total_cycles);
+            }
         }
     }
 
-    has_engine_counter.then(|| DrmFdinfoSample {
+    let mut engine_cycles = HashMap::new();
+    if !has_engine_nanos {
+        for (engine, cycles) in cycles_by_engine {
+            if let Some(&total_cycles) = total_cycles_by_engine.get(&engine) {
+                let capacity = capacity_by_engine.get(&engine).copied().unwrap_or(1).max(1);
+                engine_cycles.insert(
+                    engine,
+                    DrmEngineCycles {
+                        cycles,
+                        total_cycles,
+                        capacity,
+                    },
+                );
+            }
+        }
+    }
+
+    if !has_engine_nanos && engine_cycles.is_empty() {
+        return None;
+    }
+
+    Some(DrmFdinfoSample {
         client_key: client_id.map(|client| format!("{}:{client}", device.unwrap_or_default())),
-        engine_nanos,
+        engine_nanos: has_engine_nanos.then_some(engine_nanos),
+        engine_cycles,
     })
 }
 
@@ -720,7 +826,121 @@ mod tests {
         .expect("DRM engine sample");
 
         assert_eq!(sample.client_key.as_deref(), Some("0000:03:00.0:7"));
-        assert_eq!(sample.engine_nanos, 2_000);
+        assert_eq!(sample.engine_nanos, Some(2_000));
+        assert!(sample.engine_cycles.is_empty());
+    }
+
+    #[test]
+    fn parses_xe_drm_cycles_and_computes_utilization() {
+        let first = parse_drm_fdinfo(
+            "drm-driver:\txe\n\
+             drm-client-id:\t730\n\
+             drm-pdev:\t0000:00:02.0\n\
+             drm-cycles-rcs:\t1000\n\
+             drm-total-cycles-rcs:\t100000\n\
+             drm-cycles-vcs:\t0\n\
+             drm-total-cycles-vcs:\t100000\n\
+             drm-engine-capacity-vcs:\t2\n",
+        )
+        .expect("initial xe DRM sample");
+        assert_eq!(first.client_key.as_deref(), Some("0000:00:02.0:730"));
+        assert_eq!(first.engine_nanos, None);
+        assert_eq!(
+            first.engine_cycles.get("rcs"),
+            Some(&DrmEngineCycles {
+                cycles: 1_000,
+                total_cycles: 100_000,
+                capacity: 1,
+            })
+        );
+        assert_eq!(
+            first.engine_cycles.get("vcs"),
+            Some(&DrmEngineCycles {
+                cycles: 0,
+                total_cycles: 100_000,
+                capacity: 2,
+            })
+        );
+
+        let second = parse_drm_fdinfo(
+            "drm-driver:\txe\n\
+             drm-client-id:\t730\n\
+             drm-pdev:\t0000:00:02.0\n\
+             drm-cycles-rcs:\t3500\n\
+             drm-total-cycles-rcs:\t110000\n\
+             drm-cycles-vcs:\t4000\n\
+             drm-total-cycles-vcs:\t110000\n\
+             drm-engine-capacity-vcs:\t2\n",
+        )
+        .expect("second xe DRM sample");
+
+        let prev = ProcessGpuSample {
+            engine_nanos: None,
+            engine_cycles: first
+                .engine_cycles
+                .into_iter()
+                .map(|(engine, c)| (("0000:00:02.0:730".to_owned(), engine), c))
+                .collect(),
+        };
+        let curr = ProcessGpuSample {
+            engine_nanos: None,
+            engine_cycles: second
+                .engine_cycles
+                .into_iter()
+                .map(|(engine, c)| (("0000:00:02.0:730".to_owned(), engine), c))
+                .collect(),
+        };
+
+        // rcs: 2500 / 10000 = 25%, vcs: 4000 / (10000 * 2) = 20% -> total 45%
+        let percent = compute_gpu_percent(&prev, &curr, Some(1_000_000_000));
+        assert!(
+            (percent - 45.0).abs() < 1e-9,
+            "unexpected percent {percent}"
+        );
+    }
+
+    #[test]
+    fn process_gpu_cycles_deduplicates_repeated_xe_client_descriptions() {
+        let root = std::env::temp_dir().join(format!(
+            "processtree-linux-xe-gpu-{}-{}",
+            std::process::id(),
+            crate::unix_now_ms()
+        ));
+        let fdinfo = root.join("99/fdinfo");
+        let descriptors = root.join("99/fd");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&fdinfo).expect("create fake fdinfo directory");
+        fs::create_dir_all(&descriptors).expect("create fake descriptor directory");
+        std::os::unix::fs::symlink("/dev/dri/renderD128", descriptors.join("22"))
+            .expect("link first xe descriptor");
+        std::os::unix::fs::symlink("/dev/dri/renderD128", descriptors.join("23"))
+            .expect("link duplicated xe descriptor");
+        std::os::unix::fs::symlink("/dev/dri/card0", descriptors.join("24"))
+            .expect("link second xe client");
+
+        let client_a_t1 = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t730\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t10000\n";
+        let client_b_t1 = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t731\ndrm-cycles-rcs:\t500\ndrm-total-cycles-rcs:\t10000\n";
+        fs::write(fdinfo.join("22"), client_a_t1).expect("write first xe fdinfo");
+        fs::write(fdinfo.join("23"), client_a_t1).expect("write duplicated xe fdinfo");
+        fs::write(fdinfo.join("24"), client_b_t1).expect("write second xe client");
+        let first = process_gpu_sample(&root, 99).expect("first xe sample");
+        assert_eq!(first.engine_cycles.len(), 2);
+
+        let client_a_t2 = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t730\ndrm-cycles-rcs:\t2000\ndrm-total-cycles-rcs:\t20000\n";
+        let client_b_t2 = "drm-driver:\txe\ndrm-pdev:\t0000:00:02.0\ndrm-client-id:\t731\ndrm-cycles-rcs:\t1000\ndrm-total-cycles-rcs:\t20000\n";
+        fs::write(fdinfo.join("22"), client_a_t2).expect("update first xe fdinfo");
+        fs::write(fdinfo.join("23"), client_a_t2).expect("update duplicated xe fdinfo");
+        fs::write(fdinfo.join("24"), client_b_t2).expect("update second xe client");
+        let second = process_gpu_sample(&root, 99).expect("second xe sample");
+
+        // client 730: 1000/10000 = 10%, client 731: 500/10000 = 5% -> 15% (not 25%)
+        let percent = compute_gpu_percent(&first, &second, Some(1_000_000_000));
+        assert!(
+            (percent - 15.0).abs() < 1e-9,
+            "unexpected percent {percent}"
+        );
+
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
